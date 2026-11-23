@@ -13,6 +13,15 @@ cursor: the whole recipe, a superset of the share a run actually consumes. A tok
 run never reaches only stays an ordinary candidate in the softmax, so the superset is the
 safe side. Writes <output>.npz: counts [vocab] int64, keep (the ids counted > 0) int64,
 and <output>.json with the totals.
+
+The same counts give the evaluation's per-language token sets V_L (the "語言內排序／語言
+選擇" split): --cursor restricts to one cursor, and --store reads that cursor's selection
+from another store with the same shards and documents. Fake-French's store is P0-1's
+shard-by-shard translation of the French one, so the French behind Oracle-Train's
+fake_fra cursor is:
+
+    token_counts.py --recipe .../oracle-train-24b-v2 --cursor fake_fra \
+        --store s3://embedding-ml-transfer/sources/fineweb-2-fra_Latn-qwen3 ...
 """
 
 import argparse
@@ -65,17 +74,28 @@ def main() -> None:
     parser.add_argument("--recipe", required=True, help="the s3:// recipe URI")
     parser.add_argument("--recipe-cache", type=Path, required=True)
     parser.add_argument("--vocab-size", type=int, required=True)
+    parser.add_argument("--cursor", help="count only this cursor (default: all)")
+    parser.add_argument(
+        "--store",
+        help="with --cursor: read its selection from this store (same shards and "
+        "documents, e.g. the French store behind fake_fra) instead of the cursor's own",
+    )
     parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--output", type=Path, required=True, help="<dir>/<name>")
     arguments = parser.parse_args()
 
     recipe = localize_recipe(load_recipe(arguments.recipe), arguments.recipe_cache)
+    if arguments.store is not None and arguments.cursor is None:
+        parser.error("--store needs --cursor")
     tasks = [
-        (cursor.store, shard.name, f"{recipe.uri}/{shard.selection}")
+        (arguments.store or cursor.store, shard.name, f"{recipe.uri}/{shard.selection}")
         for phase in recipe.phases
         for cursor in phase.cursors
+        if arguments.cursor in (None, cursor.name)
         for shard in cursor.shards
     ]
+    if not tasks:
+        parser.error(f"no cursor {arguments.cursor} in {arguments.recipe}")
     counts = numpy.zeros(arguments.vocab_size, dtype=numpy.int64)
     context = multiprocessing.get_context("spawn")
     with ProcessPoolExecutor(
@@ -90,6 +110,8 @@ def main() -> None:
     keep = numpy.flatnonzero(counts > 0).astype(numpy.int64)
     info = {
         "recipe": arguments.recipe,
+        "cursor": arguments.cursor,
+        "store": arguments.store,
         "vocab_size": arguments.vocab_size,
         "shards": len(tasks),
         "tokens": int(counts.sum()),
