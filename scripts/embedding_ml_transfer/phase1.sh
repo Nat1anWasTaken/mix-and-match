@@ -91,6 +91,28 @@ a6b)
     # default width-scaled decay, which pulls the map back to the identity, not to 0
     extra=(--output-delta)
     ;;
+a4c-normmatch)
+    # A4c with every trainable row's RMS pinned to its Oracle_Emb value after each AdamW
+    # step (--hold-row-rms): the L_train rows can only turn, so what is left of A4c's gap
+    # to A1 is direction drift, not the norm mismatch wd 0 creates
+    embedding=("${trainable[@]}") extra=(--hold-row-rms)
+    ;;
+a2-seed2)
+    # Phase 1 wrap-up: second seeds of A2, A3, A6a, A6b (seed 43, as A1-seed2)
+    recipe=mono-train-20b-v2 keep=$RUNS/softmax-keep/mono-train-20b-v2.npz
+    experiment=a2 variant=-seed2 seed=43
+    ;;
+a3-seed2)
+    donor=$RUNS/donors/qwen3-0.6b-base-emb.pt vocab=151936 ein=1 eout=1
+    embedding=(--donor-embedding "$donor" --freeze-embeddings)
+    experiment=a3 variant=-seed2 seed=43
+    ;;
+a6a-seed2)
+    extra=(--untie-output) experiment=a6a variant=-seed2 seed=43
+    ;;
+a6b-seed2)
+    extra=(--output-delta) experiment=a6b variant=-seed2 seed=43
+    ;;
 *)
     echo "unknown experiment $experiment" >&2
     exit 1

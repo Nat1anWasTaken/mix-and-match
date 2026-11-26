@@ -175,6 +175,13 @@ def parse_arguments() -> argparse.Namespace:
         help="per-step hidden decay is muon_lr * this, scaled by 1 / m_in per matrix",
     )
     parser.add_argument("--adamw-weight-decay", type=float, default=0.1)
+    parser.add_argument(
+        "--hold-row-rms",
+        action="store_true",
+        help="embedding-ml-transfer A4c-normmatch: after every AdamW step, scale each "
+        "trainable embedding row back to its RMS at load time (the donor's), so only the "
+        "rows' directions train; needs a trainable --donor-embedding",
+    )
     parser.add_argument("--adamw-beta1", type=float, default=0.9)
     parser.add_argument("--adamw-beta2", type=float, default=0.95)
     parser.add_argument("--adamw-eps", type=float, default=1e-12)
@@ -469,6 +476,30 @@ def hold_dropped_rows(
     adamw.register_step_post_hook(after)
 
 
+def hold_row_rms(
+    adamw: torch.optim.Optimizer, embedding: torch.nn.Parameter, rows: torch.Tensor
+) -> None:
+    """
+    A4c-normmatch: pin each row's RMS to its value now (the donor's) after every AdamW
+    step, E[i] *= rms0[i] / rms(E[i]), so a trainable row can turn but not grow or shrink.
+    rows are the trainable ones (the masked softmax's kept rows); the others are left
+    alone, so the frozen L_ban rows stay bit for bit. Registered after hold_dropped_rows,
+    so it sees the rows that hook already restored. A row whose RMS is 0 is skipped
+    """
+    with torch.no_grad():
+        rms0 = embedding.detach().index_select(0, rows).float().pow(2).mean(1).sqrt()
+    live = rms0 > 0
+    rows, rms0 = rows[live], rms0[live]
+
+    def after(_optimizer: torch.optim.Optimizer, _args: object, _kwargs: object) -> None:
+        with torch.no_grad():
+            picked = embedding.index_select(0, rows)
+            rms = picked.float().pow(2).mean(1).sqrt().clamp_min(1e-30)
+            embedding.index_copy_(0, rows, (picked * (rms0 / rms)[:, None]).to(embedding.dtype))
+
+    adamw.register_step_post_hook(after)
+
+
 def main() -> None:
     arguments = parse_arguments()
     torch.manual_seed(arguments.seed)
@@ -608,6 +639,17 @@ def main() -> None:
                 f"masked softmax: {keep_ids.numel():,} of {model_config.vocab_size:,} "
                 f"rows kept ({arguments.softmax_keep})"
             )
+    if arguments.hold_row_rms:
+        embedding = model.model.embed_tokens.weight
+        if not embedding.requires_grad or arguments.donor_embedding is None:
+            raise ValueError("--hold-row-rms needs a trainable --donor-embedding")
+        if keep_ids is not None:
+            rows = keep_ids[keep_ids < model_config.vocab_size]
+        else:
+            rows = torch.arange(model_config.vocab_size, device=device)
+        hold_row_rms(optimizer.optimizers[1], embedding, rows)
+        if rank == 0:
+            print(f"hold row rms: {rows.numel():,} trainable rows pinned to their donor RMS")
     loss_fn = LinearCrossEntropySum(
         chunk_tokens=arguments.ce_chunk_tokens,
         compile=arguments.compile,
