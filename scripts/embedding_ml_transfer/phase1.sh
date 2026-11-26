@@ -97,6 +97,17 @@ a4c-normmatch)
     # to A1 is direction drift, not the norm mismatch wd 0 creates
     embedding=("${trainable[@]}") extra=(--hold-row-rms)
     ;;
+a3-ref)
+    # A3-ref's Upper: A3 (track 2, frozen Qwen3-0.6B-Base embedding, HP_frozen_qwen) trained
+    # on Multi-Train + Chinese, i.e. Oracle-Train v2 without its fake_fra cursor (track 2
+    # has no Fake-French rows); every other selection is Oracle-Train's. The same 99.0% of
+    # the recipe as A1 (20,980 steps = 22.0B), warmup 3% as A1. Its keep set is Multi-Train's
+    # counts plus the zh selection's (language-sets/zh). The Floor is A3's self-Floor
+    donor=$RUNS/donors/qwen3-0.6b-base-emb.pt vocab=151936 ein=1 eout=1
+    embedding=(--donor-embedding "$donor" --freeze-embeddings)
+    recipe=multi-zh-train-22b-v2 keep=$RUNS/softmax-keep/multi-zh-train-22b-v2.npz
+    steps=20980 warmup=629 tokens=22b hours=14
+    ;;
 a2-seed2)
     # Phase 1 wrap-up: second seeds of A2, A3, A6a, A6b (seed 43, as A1-seed2)
     recipe=mono-train-20b-v2 keep=$RUNS/softmax-keep/mono-train-20b-v2.npz
