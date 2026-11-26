@@ -50,7 +50,7 @@ checkpoint is what the token-level alignment is worth. The self-Floor is --floor
 same checkpoint. Real French has no rows of its own (it shares L_train's), so neither
 control applies to it.
 
---rescale-rows <keep npz> is A4's scale control: each L_ban language's own rows are
+--rescale-rows <keep npz> (alone or after --shuffle-seed) is A4's scale control: each L_ban language's own rows are
 multiplied by rms(trained L_train rows) / rms(its rows), on the input side only
 (--rescale-side input, the head is untied first) or on the tied matrix (both). It splits
 A4c's loss into the norm mismatch that wd 0 creates and the drift of the directions.
@@ -330,6 +330,7 @@ def center_rows(
     fake_rows: int,
     language_counts: dict[str, numpy.ndarray],
     train_counts: numpy.ndarray,
+    unweighted: bool = False,
 ) -> dict:
     """
     A5's mean-centering: move each L_ban language's own rows (Chinese V_ban; the
@@ -338,7 +339,10 @@ def center_rows(
     of its training text (the language-set npz, Oracle-Train's zh / fake_fra cursors, not
     the eval sets), mu(L_train) over the L_train rows (below 151,643, not V_ban) with the
     run's training counts. Shared tokens (digits, punctuation, Latin) are not moved, so a
-    language only loses its offset. Real French has no rows of its own and is untouched
+    language only loses its offset. Real French has no rows of its own and is untouched.
+    unweighted (A5-unweighted): mu(L) is the plain mean over all of the language's own rows
+    (every V_ban row; every Fake-French row), with no target-language counts at all;
+    mu(L_train) keeps its training-count weights
     """
     weights = row_weights(model)
     vocab = weights[0].shape[0]
@@ -359,6 +363,8 @@ def center_rows(
             mu_train = mean(train, train_counts)
             for name, rows in own.items():
                 counts = language_counts.get(name)
+                if unweighted:
+                    counts = numpy.ones(max(vocab, BASE_VOCAB), dtype=numpy.float64)
                 rows = rows & (counts[:vocab] > 0) if counts is not None else rows & False
                 if not rows.any():
                     continue
@@ -566,6 +572,12 @@ def main() -> None:
         help="with --rescale-rows: 'input' unties the head first and rescales only the "
         "embedding; 'both' rescales the tied matrix",
     )
+    parser.add_argument(
+        "--center-unweighted",
+        action="store_true",
+        help="with --center-rows: mu(L_ban) is the unweighted mean of all the language's "
+        "own rows (A5-unweighted); mu(L_train) stays count weighted",
+    )
     parser.add_argument("--tokenizer", default="Qwen/Qwen3-0.6B-Base")
     parser.add_argument("--fineweb2-documents", type=int, default=1000)
     parser.add_argument("--max-length", type=int, default=4096)
@@ -633,8 +645,10 @@ def main() -> None:
             model, categories, fake.members.size if has_fake else 0, arguments.shuffle_seed
         )
     if arguments.rescale_rows is not None:
-        if arguments.floor or arguments.shuffle_seed is not None or arguments.center_rows:
-            parser.error("--rescale-rows is a control of its own")
+        # The shuffle may run first (A4c-rescale-shuffle): it permutes rows within each
+        # group, so the group's RMS and hence its rescale factor are unchanged
+        if arguments.floor or arguments.center_rows:
+            parser.error("--rescale-rows combines only with --shuffle-seed")
         report |= rescale_rows(
             model, categories, fake.members.size if has_fake else 0,
             numpy.load(arguments.rescale_rows)["keep"], arguments.rescale_side,
@@ -662,9 +676,10 @@ def main() -> None:
         }
         report |= center_rows(
             model, categories, fake.members.size if has_fake else 0, counts,
-            numpy.load(arguments.center_rows)["counts"],
+            numpy.load(arguments.center_rows)["counts"], arguments.center_unweighted,
         )
         report["center_rows"] = str(arguments.center_rows)
+        report["center_unweighted"] = arguments.center_unweighted
 
     for set_name, sets in [
         ("flores", flores_items(encoder, arguments.flores, arguments.max_length)),
