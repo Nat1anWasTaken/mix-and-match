@@ -13,10 +13,15 @@ exec 2>&1
 # submitted by the HQ server's allocation queue, which runs outside a login shell. Then
 # load Lmod's init directly: /etc/profile.d/lmod.sh returns early inside a Slurm job
 # (it checks SLURM_NODELIST), so sourcing it defines nothing. MODULEPATH as it sets it
+# (and Lmod's init reads unset variables such as FPATH, so not under set -u). That
+# environment also lacks the login shell's PATH, where uv is
 if ! type module &>/dev/null; then
     export MODULEPATH=${MODULEPATH:-/work/envstack/apps/modulefiles/x86/application:/work/envstack/apps/modulefiles/x86/tools:/work/envstack/apps/modulefiles/x86/cores}
+    set +u
     source /opt/ohpc/admin/lmod/lmod/init/bash
+    set -u
 fi
+command -v uv &>/dev/null || export PATH=$HOME/.local/bin:$PATH
 module purge
 module load cuda/13.0
 
