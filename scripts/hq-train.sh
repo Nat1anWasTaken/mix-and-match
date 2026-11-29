@@ -9,8 +9,14 @@
 set -euo pipefail
 exec 2>&1
 
-# sbatch passes BASH_ENV (Lmod's init) down to the worker; source it if it got lost
-type module &>/dev/null || source /etc/profile.d/lmod.sh
+# sbatch passes BASH_ENV (Lmod's init) down to the worker, but not when the pool was
+# submitted by the HQ server's allocation queue, which runs outside a login shell. Then
+# load Lmod's init directly: /etc/profile.d/lmod.sh returns early inside a Slurm job
+# (it checks SLURM_NODELIST), so sourcing it defines nothing. MODULEPATH as it sets it
+if ! type module &>/dev/null; then
+    export MODULEPATH=${MODULEPATH:-/work/envstack/apps/modulefiles/x86/application:/work/envstack/apps/modulefiles/x86/tools:/work/envstack/apps/modulefiles/x86/cores}
+    source /opt/ohpc/admin/lmod/lmod/init/bash
+fi
 module purge
 module load cuda/13.0
 
