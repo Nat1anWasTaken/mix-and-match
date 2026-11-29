@@ -55,6 +55,14 @@ multiplied by rms(trained L_train rows) / rms(its rows), on the input side only
 (--rescale-side input, the head is untied first) or on the tied matrix (both). It splits
 A4c's loss into the norm mismatch that wd 0 creates and the drift of the directions.
 
+--french-s (A1-lexgap) adds the FLORES+ condition fr_s, French-S: real French tokenized
+exactly like Fake-French (the rare tokens outside S spelled out as bytes) but with every
+shifted id moved back to its original token, so fr_s and fake are the same token sequence
+position by position and differ only in the ids. Its V_L is fake's V_L moved back the same
+way: the same size, the unshifted S plus the same shared anchors. With --language-sets it is
+split like fake and fr, so the within-language ranking of real and Fake-French can be
+compared over sets of the same size (lexgap.py).
+
 The checkpoint's HF directory is used: it is a plain Llama computing the same function
 as training (multipliers folded in), which is all scoring needs. Runs on one GPU.
 """
@@ -103,7 +111,8 @@ DELTA_PAIRS = [
 SHOTS = 3
 # BPB sets split into within-language ranking / language selection, and their V_L file
 SPLIT_LANGUAGES = {
-    "zh": "zh", "cmn_Hani": "zh", "fake": "fake", "fake_fra": "fake", "fr": "fr", "fra_Latn": "fr"
+    "zh": "zh", "cmn_Hani": "zh", "fake": "fake", "fake_fra": "fake", "fr": "fr", "fra_Latn": "fr",
+    "fr_s": "fr_s",
 }
 
 
@@ -134,6 +143,13 @@ class FakeFrench:
         source = numpy.repeat(self.start[tokens], lengths) + numpy.arange(total) - firsts
         return self.flat[source].astype(numpy.int64)
 
+    def unshift(self, ids: numpy.ndarray) -> numpy.ndarray:
+        """Fake-French ids back to the original Qwen3 ids (shifted id 151,936 + i -> members[i])"""
+        ids = numpy.asarray(ids, dtype=numpy.int64).copy()
+        shifted = ids >= BASE_VOCAB
+        ids[shifted] = self.members[ids[shifted] - BASE_VOCAB]
+        return ids
+
 
 class Encoder:
     def __init__(self, tokenizer_name: str, fake: FakeFrench | None) -> None:
@@ -141,13 +157,17 @@ class Encoder:
         self.fake = fake
 
     def encode(self, text: str, language: str) -> numpy.ndarray:
-        """language 'fake' is French, tokenized and then shifted"""
+        """
+        language 'fake' is French, tokenized and then shifted; 'fr_s' (French-S) is the
+        same sequence with the shift undone
+        """
         ids = numpy.array(
             self.tokenizer(text, add_special_tokens=False)["input_ids"], dtype=numpy.int64
         )
-        if language == "fake":
+        if language in ("fake", "fr_s"):
             assert self.fake is not None
-            return self.fake.translate(ids)
+            shifted = self.fake.translate(ids)
+            return shifted if language == "fake" else self.fake.unshift(shifted)
         return ids
 
 
@@ -425,12 +445,14 @@ def rescale_rows(
 
 
 def flores_items(
-    encoder: Encoder, flores: Path, max_length: int
+    encoder: Encoder, flores: Path, max_length: int, french_s: bool = False
 ) -> dict[str, tuple[list[list[Item]], numpy.ndarray]]:
     """Per language: each sentence's windows and its UTF-8 bytes"""
     sets = {}
 
     extra = [("fra_Latn", "fake")] if encoder.fake is not None else []
+    if french_s:
+        extra.append(("fra_Latn", "fr_s"))
     for code, short in [*FLORES_LANGS.items(), *extra]:
         texts = read_jsonl(flores / f"devtest-{code}.jsonl")
         sets[short] = (
@@ -578,6 +600,12 @@ def main() -> None:
         help="with --center-rows: mu(L_ban) is the unweighted mean of all the language's "
         "own rows (A5-unweighted); mu(L_train) stays count weighted",
     )
+    parser.add_argument(
+        "--french-s",
+        action="store_true",
+        help="A1-lexgap: also score FLORES+ French-S (fr_s), French cut like Fake-French "
+        "but not shifted, split over fake's V_L moved back (needs --fake-french)",
+    )
     parser.add_argument("--tokenizer", default="Qwen/Qwen3-0.6B-Base")
     parser.add_argument("--fineweb2-documents", type=int, default=1000)
     parser.add_argument("--max-length", type=int, default=4096)
@@ -656,6 +684,8 @@ def main() -> None:
         report["rescale_rows"] = str(arguments.rescale_rows)
     if not has_fake:
         print(f"vocab {vocab}: no Fake-French table or rows, skipping fake", flush=True)
+    if arguments.french_s and fake is None:
+        parser.error("--french-s needs --fake-french")
     encoder = Encoder(arguments.tokenizer, fake)
     rng = numpy.random.default_rng(arguments.seed)
     arrays: dict[str, numpy.ndarray] = {}
@@ -667,6 +697,16 @@ def main() -> None:
             mask[torch.from_numpy(keep[keep < vocab])] = True
             language_sets[name] = mask.to(device)
             report[f"language_set_{name}"] = int(mask.sum())
+        if arguments.french_s:
+            # fake's V_L with the shift undone: the shifted ids become their S members, the
+            # shared anchors (below 151,936) stay. S and the anchors are disjoint, so the
+            # set keeps fake's size
+            keep = fake.unshift(numpy.load(arguments.language_sets / "fake.npz")["keep"])
+            mask = torch.zeros(vocab, dtype=torch.bool)
+            mask[torch.from_numpy(keep[keep < vocab])] = True
+            assert int(mask.sum()) == report["language_set_fake"], "French-S V_L lost ids"
+            language_sets["fr_s"] = mask.to(device)
+            report["language_set_fr_s"] = int(mask.sum())
     if arguments.center_rows is not None:
         if arguments.language_sets is None or arguments.floor or arguments.shuffle_seed is not None:
             parser.error("--center-rows needs --language-sets and no other control")
@@ -682,7 +722,7 @@ def main() -> None:
         report["center_unweighted"] = arguments.center_unweighted
 
     for set_name, sets in [
-        ("flores", flores_items(encoder, arguments.flores, arguments.max_length)),
+        ("flores", flores_items(encoder, arguments.flores, arguments.max_length, arguments.french_s)),
         (
             "fineweb2",
             fineweb2_items(
@@ -716,7 +756,12 @@ def main() -> None:
             key = f"bpb/{set_name}/{language}"
             arrays[f"{key}/nll"], arrays[f"{key}/bytes"] = nll, utf8
             value, low, high = bootstrap(nll, utf8, rng, arguments.bootstrap)
-            report["metrics"][key] = {"value": value, "ci95": [low, high], "n": len(groups)}
+            report["metrics"][key] = {
+                "value": value,
+                "ci95": [low, high],
+                "n": len(groups),
+                "targets": int(sum(item.end - item.start for item in items)),
+            }
             print(f"{key}: {value:.4f} [{low:.4f}, {high:.4f}]", flush=True)
             if subset is None:
                 continue
