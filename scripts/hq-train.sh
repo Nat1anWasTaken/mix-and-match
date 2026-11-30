@@ -66,7 +66,72 @@ echo "args: ${args[*]}"
 # The task can see every GPU on the node; CUDA uses only these
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader -i "$CUDA_VISIBLE_DEVICES"
 
-# --no-sync: tasks on one node start at the same time, and uv syncing the shared .venv
-# from several of them at once would race. Run `uv sync --frozen` before queueing
-exec uv run --frozen --no-sync torchrun --standalone --nproc_per_node="$gpus" \
-    train.py "${args[@]}"
+# A run that dies before its first training step because of the cluster, not our code,
+# is tried again here, up to MAX_ATTEMPTS times. HQ itself only restarts tasks whose
+# worker was lost; a task that exits non-zero stays failed.
+#
+#   - a service refusing (Hugging Face's 429 rate limit, flock-api answering 5xx, as
+#     the S3 credential process reports it): wait a minute and try again on this node
+#   - no network answer at all (S3 timeouts): this node may be bad.
+#     ~/.local/opt/hyperqueue/hq-health.sh suspect records it; at the second such failure
+#     on this node within 15 minutes it marks the node bad (bin/sbatch then keeps new
+#     pools off it) and stops this pool's worker, so HQ starts this task and the others
+#     here again on other nodes. Before that, the task tries again on this node
+#
+# A run that got to a training step is not retried: whatever happened is not a startup
+# problem.
+MAX_ATTEMPTS=3
+SERVICE_ERRORS='429 Too Many Requests|answered 5[0-9][0-9]'
+NETWORK_ERRORS='NETWORK_CONNECTION|curlCode: 28|Timeout was reached|Connection timed out'
+health=$HOME/.local/opt/hyperqueue/hq-health.sh
+output=$(mktemp)
+trap 'rm -f "$output"' EXIT
+stopping=0
+
+for ((attempt = 1; ; attempt++)); do
+    (( attempt > 1 )) && echo "attempt $attempt of $MAX_ATTEMPTS on this node"
+    : >"$output"
+    # --no-sync: tasks on one node start at the same time, and uv syncing the shared
+    # .venv from several of them at once would race. Run `uv sync --frozen` before
+    # queueing. In the background, so a TERM (HQ cancelling the task or stopping its
+    # worker) reaches the trap at once and is passed on to torchrun
+    uv run --frozen --no-sync torchrun --standalone --nproc_per_node="$gpus" \
+        train.py "${args[@]}" > >(tee -a "$output") 2>&1 &
+    child=$!
+    trap 'stopping=1; kill -TERM "$child" 2>/dev/null' TERM INT
+    status=0
+    wait "$child" || status=$?
+    # A TERM ends the first wait early; wait for torchrun itself to exit
+    while kill -0 "$child" 2>/dev/null; do wait "$child" || status=$?; done
+    trap - TERM INT
+    # tee may still be writing the last lines
+    sleep 1
+
+    (( status == 0 )) && exit 0
+    (( stopping )) && exit "$status"
+
+    if grep -qE '^step [0-9]+:' "$output" || (( attempt >= MAX_ATTEMPTS )); then
+        exit "$status"
+    fi
+
+    if grep -qE "$SERVICE_ERRORS" "$output"; then
+        echo "failed on a service error ($(grep -m1 -oE "$SERVICE_ERRORS" "$output")), trying again in 60 s"
+        sleep 60
+        continue
+    fi
+
+    if reason=$(grep -m1 -oE "($NETWORK_ERRORS).{0,100}" "$output"); then
+        if [[ -x $health ]] && "$health" suspect "$reason"; then
+            echo "this node is marked bad and its worker is stopping; HQ will run this task elsewhere"
+            # Until the worker's stop reaches this task
+            trap 'exit "$status"' TERM INT
+            sleep 600 &
+            wait $! || true
+            exit "$status"
+        fi
+        echo "failed on a network error, trying again on this node"
+        continue
+    fi
+
+    exit "$status"
+done
