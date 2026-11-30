@@ -15,6 +15,11 @@
 #      while the job runs, then runs --stage upload here if the job completed. Without
 #      --remote it skips the upload; rerun with --stage upload by hand any time
 #
+# For a scorer, fetch and process only take the fragments the local --meta column lacks,
+# so a dataset too large to mirror at once goes in rounds: run this with --fragments K,
+# delete the mirror once the upload is done, rerun with a larger K. Keep --meta (see
+# src/recipe/scorers/harness.py).
+#
 # Extra sbatch options go in SBATCH_ARGS, e.g. SBATCH_ARGS="--partition=development
 # --time=08:00:00".
 

@@ -39,7 +39,7 @@ run() parses the common arguments plus the scorer's own from add_arguments:
 
 and then by --stage:
 
-    fetch     mirrors the fragments, then calls fetch
+    fetch     mirrors the fragments the column (--meta) still lacks, then calls fetch
     process   calls setup, scans the fragments the column still lacks (from --mirror)
     / all     in parallel, writes one <fragment_id>.npy each, and logs progress and a
               summary of the column over every --fragments fragment to wandb
@@ -58,6 +58,13 @@ Next to the fragments, like a compiler beside its recipe:
 Fragments are skipped by name, so rerunning, or rerunning with a larger --fragments,
 only scores what is missing. A run that finds every fragment there changes nothing
 and opens no wandb run.
+
+In the split stages the local column under --meta is what says which fragments are
+done (compute nodes there have no internet, so process can't ask --remote). fetch and
+process only need the fragments it lacks, so a dataset too large to mirror at once can
+be scored in rounds: score K fragments, upload, delete the mirror, then rerun with a
+larger K. Keep the local --meta between rounds, or every fragment is fetched and
+scored again (harmless, as the values are the same, but slow).
 
 A slow scorer (a fastText model over tens of millions of documents) can be split over
 several nodes: N jobs with --part 0/N ... --part N-1/N each score every N-th of the
@@ -547,11 +554,17 @@ def run(
         )
 
         if arguments.stage == "fetch":
+            pending = column.missing(fragment_ids, arguments.workers)
+            print(
+                f"{arguments.mirror}: fetching the {len(pending)} of "
+                f"{len(fragment_ids)} fragments {column.uri} lacks",
+                flush=True,
+            )
             fetch_fragments(
                 arguments.dataset,
                 dataset.version,
                 arguments.mirror,
-                fragment_ids,
+                pending,
                 min(arguments.workers, 32),
             )
 
@@ -562,7 +575,12 @@ def run(
 
         if arguments.mirror is not None:
             mirror = open_mirror(arguments.mirror, arguments.dataset, dataset.version)
-            check_mirrored(mirror, arguments.mirror, fragment_ids)
+            # Only what score() will read: the fragments the column lacks
+            check_mirrored(
+                mirror,
+                arguments.mirror,
+                column.missing(fragment_ids, arguments.workers),
+            )
 
         # Read before scoring, so an edit during a long run can't change the copy
         source_file = inspect.getsourcefile(setup)

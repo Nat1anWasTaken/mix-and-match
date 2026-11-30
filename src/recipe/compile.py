@@ -20,17 +20,27 @@ do anything numpy can; this module handles the rest:
         run(compile, add_arguments)
 
 run() parses the common arguments (--output, --total-tokens, --margin, --seed,
---workers, --meta, --tokenizer) plus the compiler's own from add_arguments, calls
-compile, then writes the recipe with a copy of the compiler's code and the git commit
-it ran at.
+--workers, --meta, --tokenizer, --fragments) plus the compiler's own from
+add_arguments, calls compile, then writes the recipe with a copy of the compiler's code
+and the git commit it ran at.
 
 Sources are Lance datasets with per-fragment metadata columns under --meta
 (metadata.py), written by the scorers. Every source needs text_length: a row is a
 document if its text_length is above 0, and its tokens are estimated from it
 (lengths.py), so the recipe's token counts are estimates (tokens_estimated). A source's
-documents are those of the fragments its text_length column covers, the first K in
-prepare.py's shuffled order; every other column a compiler reads must cover the same
-fragments. To compile from more of a dataset, score more fragments.
+documents are those of its first K fragments in prepare.py's shuffled order (the
+order scorers' --fragments K uses), and text_length and every other column a compiler
+reads must cover them. --fragments sets K: a number, all, or scored (the default: the
+longest prefix text_length covers), and NAME=K for one source by its recipe name, e.g.
+--fragments 64 --fragments wiki=all. A number above a source's fragment count means
+all of them.
+
+Pin K when the metadata may grow, e.g. while scorers extend a dataset in the
+background: with scored, the same compile picks up more fragments as they are scored,
+so it gives a different recipe. K also bounds the recipe's cache (src/recipe/cache.py
+copies every fragment the recipe selects from, and a sample spreads over all K).
+Either way the recipe records each source's K (compiler.fragments), so passing them
+back reproduces it.
 
 Speed: a compiler reads per-fragment arrays, often on S3, where latency dominates.
 Context.open_many opens every source at once, its fragments' columns in parallel too,
@@ -78,6 +88,51 @@ DEFAULT_WORKERS = 16
 DEFAULT_TOKENIZER = "meta-llama/Llama-3.2-1B"
 # prepare.py's, so fragment prefixes match the scored ones
 FRAGMENT_SEED = 42
+# --fragments: the longest prefix text_length covers
+SCORED = "scored"
+
+# A source's K: a fragment count, None for all, or SCORED
+type FragmentLimit = int | None | str
+
+
+def parse_fragment_limit(value: str) -> FragmentLimit:
+    if value == "all":
+        return None
+
+    if value == SCORED:
+        return value
+
+    count = int(value)
+
+    if count <= 0:
+        raise ValueError(f"--fragments {value}: needs a positive count, all or scored")
+
+    return count
+
+
+def parse_fragments(
+    values: Sequence[str] | None,
+) -> tuple[FragmentLimit, dict[str, FragmentLimit]]:
+    """
+    --fragments K|all|scored and NAME=K|all|scored, repeated: (the default, by source)
+    """
+    default: FragmentLimit = SCORED
+    by_source: dict[str, FragmentLimit] = {}
+
+    for value in values or []:
+        name, separator, limit = value.rpartition("=")
+
+        if separator:
+            if not name or name in by_source:
+                raise ValueError(f"--fragments {value}: empty or repeated source name")
+
+            by_source[name] = parse_fragment_limit(limit)
+        else:
+            default = parse_fragment_limit(limit)
+
+    return default, by_source
+
+
 LENGTH_KIND = "text_length"
 # LAB.md: repeated tokens may be at most this fraction of the unique ones
 MAX_REPEAT_FRACTION = 0.1
@@ -397,6 +452,7 @@ class Context:
         self.workers: int = arguments.workers
         self.meta: str = arguments.meta
         self.tokenizer_name: str = arguments.tokenizer
+        self.fragment_limits = parse_fragments(arguments.fragments)
         self.random_generator = numpy.random.default_rng(self.seed)
         self.sources: dict[str, Source] = {}
         self.phases: list[str] = []
@@ -491,12 +547,27 @@ class Context:
         version = int(info["dataset_version"])  # type: ignore[call-overload]
         dataset = open_dataset(uri, version)
         order = shuffled_fragment_ids(dataset, FRAGMENT_SEED)
-        missing = set(lengths_column.missing(order, self.workers))
-        # The longest prefix of the order that is scored
-        fragment_ids = list(itertools.takewhile(lambda i: i not in missing, order))
+        default, by_source = self.fragment_limits
+        limit = by_source.get(name, default)
 
-        if not fragment_ids:
-            raise FileNotFoundError(f"{lengths_column.uri} has no fragments")
+        if limit == SCORED:
+            missing = set(lengths_column.missing(order, self.workers))
+            # The longest prefix of the order that is scored
+            fragment_ids = list(itertools.takewhile(lambda i: i not in missing, order))
+
+            if not fragment_ids:
+                raise FileNotFoundError(f"{lengths_column.uri} has no fragments")
+        else:
+            assert limit is None or isinstance(limit, int)
+            fragment_ids = order if limit is None else order[:limit]
+            lacking = lengths_column.missing(fragment_ids, self.workers)
+
+            if lacking:
+                raise FileNotFoundError(
+                    f"{lengths_column.uri} lacks {len(lacking)} of the first "
+                    f"{len(fragment_ids)} fragments (e.g. {lacking[:5]}); score it with "
+                    f"--fragments {len(fragment_ids)}, or compile from fewer"
+                )
 
         characters = lengths_column.read_fragments(fragment_ids, self.workers)
         calibration = calibrate(dataset, characters, tokenizer, self.seed)
@@ -553,6 +624,12 @@ class Context:
     ) -> tuple[Recipe, dict[tuple[str, str, int], Selection]]:
         selections: dict[tuple[str, str, int], Selection] = {}
         phases = []
+        unknown = set(self.fragment_limits[1]) - set(self.sources)
+
+        if unknown:
+            raise ValueError(
+                f"--fragments names sources the compiler never opened: {sorted(unknown)}"
+            )
 
         for phase_name in self.phases:
             cursors = []
@@ -629,6 +706,11 @@ class Context:
                 **compiler,
                 "calibration": {
                     name: source.calibration.to_dict()
+                    for name, source in self.sources.items()
+                },
+                # Each source's K, the first K in the shuffled order (see --fragments)
+                "fragments": {
+                    name: len(source.fragment_ids)
                     for name, source in self.sources.items()
                 },
             },
@@ -735,6 +817,13 @@ def run(
         "--tokenizer",
         default=DEFAULT_TOKENIZER,
         help="the tokenizer training uses, for the length estimates",
+    )
+    parser.add_argument(
+        "--fragments",
+        action="append",
+        metavar="[NAME=]K|all|scored",
+        help="compile from each source's first K fragments (default: scored, the "
+        "prefix text_length covers); NAME=K for one source; repeatable",
     )
 
     if add_arguments is not None:
